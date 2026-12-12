@@ -1,4 +1,14 @@
+"""
+LinkGuard v5 - URL and website risk checker
+Install: pip install streamlit requests pandas
+Run:     streamlit run linkguard.py
 
+Optional API keys (environment variables or .streamlit/secrets.toml):
+GOOGLE_SAFE_BROWSING_API_KEY
+VIRUSTOTAL_API_KEY
+
+Note: Reachability is not proof of legitimacy; no threat-feed match is
+not proof of safety. This is a screening tool, not a guarantee.
 """
 import os
 import re
