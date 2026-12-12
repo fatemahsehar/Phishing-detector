@@ -1,0 +1,93 @@
+name: Prepare Dataset & Train LinkGuard ML
+
+on:
+  workflow_dispatch:
+    inputs:
+      phiusiil_zip_url:
+        description: "Direct URL to phiusiil+phishing+url+dataset.zip (leave blank to try UCI mirror)"
+        required: false
+        default: "https://archive.ics.uci.edu/static/public/967/phiusiil+phishing+url+dataset.zip"
+        type: string
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy scikit-learn scipy joblib matplotlib tabulate
+
+      - name: Download and extract PhiUSIIL dataset
+        run: |
+          curl -fSL "${{ inputs.phiusiil_zip_url }}" -o phiusiil.zip
+          unzip -o phiusiil.zip
+          ls -lh PhiUSIIL_Phishing_URL_Dataset.csv
+
+      - name: Prepare dataset and run baseline evaluation
+        run: |
+          python linkguard_eval.py prepare --phiusiil PhiUSIIL_Phishing_URL_Dataset.csv --out data/dataset.csv
+          python linkguard_eval.py evaluate --data data/dataset.csv --outdir results
+
+      - name: Train hybrid ML model
+        run: |
+          python -c "
+          import os, joblib, numpy as np, pandas as pd
+          from sklearn.ensemble import RandomForestClassifier
+          from sklearn.feature_extraction.text import TfidfVectorizer
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import roc_auc_score, average_precision_score, precision_recall_curve
+          from sklearn.model_selection import GroupShuffleSplit
+          import linkguard_ml as lml
+
+          df = pd.read_csv('data/dataset.csv')
+          df['label'] = df['label'].astype(int)
+          gss = GroupShuffleSplit(n_splits=1, test_size=0.3, random_state=42)
+          tr_idx, te_idx = next(gss.split(df, df['label'], groups=df['domain']))
+          tr, te = df.iloc[tr_idx], df.iloc[te_idx]
+
+          vec = TfidfVectorizer(analyzer='char', ngram_range=(3, 5), min_df=3, sublinear_tf=True, max_features=200_000, lowercase=True)
+          lr = LogisticRegression(max_iter=1000, class_weight='balanced', solver='liblinear', random_state=42)
+          rf = RandomForestClassifier(n_estimators=200, max_depth=24, min_samples_leaf=2, class_weight='balanced_subsample', n_jobs=-1, random_state=42)
+
+          lr.fit(vec.fit_transform([lml._strip_url(u) for u in tr['url_norm']]), tr['label'].values)
+          rf.fit(lml.featurize_lexical(tr['url_norm']), tr['label'].values)
+
+          p_blend = 0.5 * lr.predict_proba(vec.transform([lml._strip_url(u) for u in te['url_norm']]))[:, 1] + 0.5 * rf.predict_proba(lml.featurize_lexical(te['url_norm']))[:, 1]
+          precs, recs, thrs = precision_recall_curve(te['label'].values, p_blend)
+          f1s = 2 * precs[:-1] * recs[:-1] / np.maximum(precs[:-1] + recs[:-1], 1e-12)
+          med_thr = float(thrs[int(np.argmax(f1s))])
+          hi_idx = np.where(precs[:-1] >= 0.985)[0]
+          high_thr = float(thrs[hi_idx[0]]) if len(hi_idx) else 0.85
+
+          lr.fit(vec.fit_transform([lml._strip_url(u) for u in df['url_norm']]), df['label'].values)
+          rf.fit(lml.featurize_lexical(df['url_norm']), df['label'].values)
+
+          os.makedirs('models', exist_ok=True)
+          joblib.dump({
+              'model_name': 'Hybrid Ensemble (Char TF-IDF LR + 25-Feature Lexical RF)',
+              'dataset': 'PhiUSIIL Phishing URL Dataset (UCI ID 967, Prasad & Chandra 2024)',
+              'n_samples': len(df), 'tfidf_vectorizer': vec, 'tfidf_lr': lr, 'lexical_rf': rf,
+              'weight_lr': 0.5, 'weight_rf': 0.5,
+              'med_threshold': round(med_thr, 4), 'high_threshold': round(high_thr, 4),
+              'holdout_roc_auc': round(float(roc_auc_score(te['label'].values, p_blend)), 4),
+              'holdout_pr_auc': round(float(average_precision_score(te['label'].values, p_blend)), 4),
+          }, 'models/linkguard_hybrid_ml.joblib', compress=3)
+          print('Saved models/linkguard_hybrid_ml.joblib successfully!')
+          "
+
+      - name: Upload trained model and evaluation results as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linkguard-trained-bundle
+          path: |
+            models/linkguard_hybrid_ml.joblib
+            results/
